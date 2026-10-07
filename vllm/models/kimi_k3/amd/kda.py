@@ -251,10 +251,36 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             "fused" if self.use_fused_chunk else "triton",
         )
         # TODO: Remove the extra config arg once tested
+        #
+        # Default to OFF on ROCm pending a real fix for a GPU OOM/crash
+        # regression (HSA_STATUS_ERROR_OUT_OF_RESOURCES, "Available Free
+        # mem : 0 MB", workers dying) introduced by this feature's initial
+        # landing. Confirmed via git-bisection + a clean on-hardware A/B
+        # repro (MI355X, TP=8, dummy weights, the perf-eval kimi_k3-mi355x
+        # vllm_bench "8k-in-1k-out" phase at max-concurrency=128):
+        #   - With this flag forced True (as shipped): the server reliably
+        #     crashes ~30-90s into the benchmark with the HSA OOM above,
+        #     while GPU KV cache usage is only ~30% (i.e. not a KV-cache
+        #     pool exhaustion -- the loss is in GPU memory vLLM's own
+        #     allocator never tracked).
+        #   - With this flag forced False (all other code/env held fixed):
+        #     the identical benchmark runs cleanly to completion.
+        # The ROCm checkpoint-export kernel path
+        # (fused_kda_chunk_kernel_rocm.cu) itself documents an invariant it
+        # never actually checks: "A block reads row `state_indices[n]` at
+        # entry and writes it at exit, so `checkpoint_state_indices` must
+        # name no row in `state_indices`; a checkpoint aimed at one would be
+        # a write racing that read." Under concurrent prefill traffic this
+        # looks like exactly the kind of unenforced cross-request block
+        # aliasing that corrupts device-level state outside PyTorch's
+        # tracked allocator and eventually surfaces as a HIP OOM. Re-enable
+        # only after that invariant is either enforced (e.g. with an
+        # assertion wired to a debug build) or proven unreachable, and the
+        # fix is validated the same way (live MI355X repro, not logs alone).
         self.use_prefill_checkpoint = (
-            additional_config.get("kda_prefill_checkpoint", True)
+            additional_config.get("kda_prefill_checkpoint", False)
             if isinstance(additional_config, dict)
-            else True
+            else False
         )
         self._checkpoint_exporter = KimiK3ROCmKDAPrefillCheckpointExporter(
             state_len=self.conv_size - 1
